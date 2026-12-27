@@ -1,0 +1,6 @@
+__pycache__/
+*.jsonl
+eval-*.json
+conversations-*.json
+.env
+.venv/

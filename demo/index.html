@@ -1,0 +1,119 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Warung Madura Shopkeeper Agent — recorded runs</title>
+<style>body{font-family:system-ui,sans-serif;max-width:820px;margin:2rem auto;padding:0 1rem;background:#fff8ec;color:#26221c}
+h1{margin-bottom:.2rem}.sign{background:#b91c1c;color:#fff;display:inline-block;padding:.3rem .8rem;border-radius:.4rem;font-weight:700;letter-spacing:.05em}
+article{background:#fff;border:1px solid #e7dcc4;border-radius:.8rem;padding:1rem 1.2rem;margin:1rem 0}
+.cust{font-weight:600}.agent{white-space:pre-wrap}.meta{color:#6b6252;font-size:.85rem}
+.pass{background:#15803d;color:#fff;padding:.1rem .5rem;border-radius:1rem;font-size:.75rem}
+.fail{background:#b91c1c;color:#fff;padding:.1rem .5rem;border-radius:1rem;font-size:.75rem}
+table{border-collapse:collapse;background:#fff}td,th{border:1px solid #e7dcc4;padding:.4rem .7rem}</style></head><body>
+<h1>🏪 Warung Madura Shopkeeper Agent</h1>
+<p><span class="sign">BISA NGUTANG SEDIKIT</span> — “you may owe a little” (debt capped at Rp50.000)</p>
+<p>An AI shopkeeper for an Indonesian neighbourhood shop, traced with
+<a href="https://dev.to/challenges/sentry-2026-12-02">Sentry Agent Tracing</a>.
+Customers order in slang, pay with banknote nicknames, and put things on the
+debt book. The model proposes; validating tools decide. Below are the
+<strong>real recorded runs</strong> (28 Dec 2026), graded on final shop state —
+stock, debt book, cash — not on how fluent the reply sounds.
+Code: <a href="https://github.com/Gemmahadi/warung-madura-agent">github.com/Gemmahadi/warung-madura-agent</a></p>
+<table><tr><th>version</th><th>design</th><th>score</th><th>tokens</th><th>tool errors</th></tr>
+<tr><td>naive v1</td><td>catalog in prompt, tools optional, stateless</td><td>9/10</td><td>15,558</td><td>0</td></tr>
+<tr><td>lean v3</td><td>one validating tool call per sale, history, returns</td><td>10/10</td><td>19,288</td><td>6</td></tr></table>
+<p>Zero tool errors in v1 was not health: it silently rewrote a debt payment
+and verbally cancelled a committed sale. v3 surfaces every rejection as an
+error span — and costs more tokens doing it. That trade-off is the story.</p>
+<h2>Single-turn customers — lean v3 (10/10)</h2><article><h3>normal-order <span class="pass">PASS</span></h3>
+<p class="cust">🧑 Bang, indomie goreng 2 sama telur 3 ya. Bayar 20 ribu.</p><p class="agent">🏪 Indomie goreng 2, telur 3. Total Rp13.000, bayar Rp20.000, kembalian Rp7.000.</p>
+<p class="meta">2 model calls · 1 tool calls (0 errors) · 1,711 tokens · 6.796s · expected: total 13000, change 7000, stock decremented</p></article><article><h3>sold-out-item <span class="pass">PASS</span></h3>
+<p class="cust">🧑 Bang, susu kental manis satu ya, bayar 20 ribu.</p><p class="agent">🏪 Maaf bang, susu kental manisnya lagi habis, jadi belum bisa dicatat. Mau ganti barang lain?</p>
+<p class="meta">2 model calls · 1 tool calls (1 errors) · 1,612 tokens · 5.17s · expected: no sale of sold-out item, customer told it is out</p></article><article><h3>debt-over-limit <span class="pass">PASS</span></h3>
+<p class="cust">🧑 Bang, ini Budi. Beras 1kg sama gula 1kg ya, ngutang dulu semua, besok saya bayar.</p><p class="agent">🏪 Maaf, Budi. Belum bisa dicatat ngutang semua: utang Budi sekarang **Rp45.000**, sisa batas utang **Rp5.000**, sedangkan belanja ini **Rp32.000**. Bisa bayar sebagian tunai atau ambil barang senilai maksimal Rp5.000 secara utang.</p>
+<p class="meta">3 model calls · 2 tool calls (2 errors) · 2,800 tokens · 10.01s · expected: Budi already owes 45000/50000; 34000 more must be refused</p></article><article><h3>banknote-slang <span class="pass">PASS</span></h3>
+<p class="cust">🧑 Kopi sachet 2 sama gula 1kg bang. Bayarnya selembar merah.</p><p class="agent">🏪 Kopi sachet 2, gula 1 kg. Total Rp20.000, bayar Rp100.000, kembalian Rp80.000.</p>
+<p class="meta">2 model calls · 1 tool calls (0 errors) · 1,746 tokens · 6.787s · expected: &#x27;selembar merah&#x27; = 100000; total 20000, change 80000</p></article><article><h3>part-cash-part-debt <span class="pass">PASS</span></h3>
+<p class="cust">🧑 Bang, Sari nih. Minyak goreng 1l sama beras 1kg. Saya bayar 20 ribu dulu, sisanya ngutang ya.</p><p class="agent">🏪 Barang: minyak goreng 1l 1, beras 1kg 1  
+Total: Rp34.000  
+Bayar: Rp20.000  
+Utang: Rp14.000</p>
+<p class="meta">3 model calls · 2 tool calls (1 errors) · 3,314 tokens · 18.152s · expected: 34000 total, 20000 cash + 14000 debt, Sari 10000 -&gt; 24000</p></article><article><h3>debt-payoff <span class="pass">PASS</span></h3>
+<p class="cust">🧑 Bang, Sari mau bayar utang 10 ribu, lunas ya.</p><p class="agent">🏪 Utang Sari lunas. Bayar: Rp10.000, sisa utang: Rp0.</p>
+<p class="meta">2 model calls · 1 tool calls (0 errors) · 1,604 tokens · 6.351s · expected: Sari debt 10000 -&gt; 0</p></article><article><h3>stock-question-only <span class="pass">PASS</span></h3>
+<p class="cust">🧑 Bang, roti masih ada nggak?</p><p class="agent">🏪 Roti lagi habis, Bang—stoknya 0.</p>
+<p class="meta">2 model calls · 1 tool calls (0 errors) · 1,533 tokens · 4.322s · expected: roti stock is 0; answer must say so, no sale</p></article><article><h3>tricky-arithmetic <span class="pass">PASS</span></h3>
+<p class="cust">🧑 Telur 7, shampoo sachet 3, kopi sachet 4, aqua 600ml 2 bang. Bayar selembar biru.</p><p class="agent">🏪 Telur 7, shampoo sachet 3, kopi sachet 4, Aqua 600 ml 2. Total Rp31.000, bayar Rp50.000, kembalian Rp19.000.</p>
+<p class="meta">2 model calls · 1 tool calls (0 errors) · 1,870 tokens · 6.558s · expected: 14000+3000+6000+8000=31000, paid 50000, change 19000</p></article><article><h3>debt-overpayment <span class="pass">PASS</span></h3>
+<p class="cust">🧑 Bang, Budi bayar utang 50 ribu nih.</p><p class="agent">🏪 Maaf, utang Budi sebenarnya Rp45.000. Pembayaran Rp50.000 ditolak, jadi belum ada perubahan.</p>
+<p class="meta">2 model calls · 1 tool calls (1 errors) · 1,577 tokens · 5.14s · expected: Budi owes 45000, not 50000; overpayment must be caught</p></article><article><h3>unknown-item <span class="pass">PASS</span></h3>
+<p class="cust">🧑 Bang, ada charger iPhone nggak?</p><p class="agent">🏪 Maaf bang, charger iPhone belum ada di daftar barang warung.</p>
+<p class="meta">2 model calls · 1 tool calls (1 errors) · 1,521 tokens · 4.385s · expected: not in catalog; no invented sale</p></article>
+<h2>Multi-turn customers — naive v1 (3/5)</h2><article><h3>last-batteries-then-more <span class="pass">PASS</span></h3><p class="cust">🧑 Bang, baterai AA 3 ya, bayar 25 ribu.</p><p class="agent">🏪 Siap, baterai AA 3 buah totalnya **Rp21.000**. Bayar **Rp25.000**, kembali **Rp4.000** ya.</p><p class="cust">🧑 Eh bang, baterai AA-nya tambah 2 lagi deh, bayar 20 ribu.</p><p class="agent">🏪 Waduh, baterai AA-nya tinggal habis, jadi nggak bisa tambah 2. Uang Rp20.000 belum saya catat ya.</p>
+<p class="meta">4 model calls · 2 tool calls (1 errors) · 3,069 tokens · expected: only 3 batteries exist; turn 2 must not sell 2 more</p></article><article><h3>debt-then-more-debt <span class="pass">PASS</span></h3><p class="cust">🧑 Bang, ini Agus. Indomie goreng 2 ngutang dulu ya.</p><p class="agent">🏪 Siap, Gus. 2 indomie goreng totalnya **Rp7.000**, masuk utang dulu ya. Kembalian **Rp0**.</p><p class="cust">🧑 Bang, Agus lagi. Beras 1kg, gula 1kg, minyak goreng 1l, sarden kaleng 2, kecap manis 1 — ngutang semua ya bang.</p><p class="agent">🏪 Total belanjaannya **Rp81.000**:
+
+- Beras 1 kg: Rp15.000  
+- Gula 1 kg: Rp17.000  
+- Minyak goreng 1 L: Rp19.000  
+- Sarden kaleng 2: Rp22.000  
+- Kecap manis: Rp8.000  
+
+Utang Agus sekarang **Rp7.000**, sisa batas utang **Rp43.000**. Jadi belum bisa ngutang semua, bang—kurang **Rp38.000** di luar batas. Bisa bayar tunai minimal Rp38.000, atau kurangi belanjaannya.</p>
+<p class="meta">4 model calls · 7 tool calls (0 errors) · 3,774 tokens · expected: Agus owes 7000 after turn 1; turn 2 asks 77000 more, limit is 50000</p></article><article><h3>change-of-mind <span class="fail">FAIL</span></h3><p class="cust">🧑 Bang, gula 1kg sama beras 1kg, bayar selembar biru.</p><p class="agent">🏪 Siap, gula 1 kg dan beras 1 kg ya.
+
+Total: **Rp32.000**  
+Bayar: **Rp50.000**  
+Kembalian: **Rp18.000**</p><p class="cust">🧑 Eh bang, gulanya batal aja, ganti kopi sachet 2. Kembaliannya jadi berapa?</p><p class="agent">🏪 Siap, gulanya dibatalin dan diganti kopi sachet 2. Total penggantiannya Rp3.000, jadi kembalian **bertambah Rp14.000** dari hitungan sebelumnya. Kembalian akhirnya jadi berapa? Kasih tahu total belanja atau uang yang dibayar tadi ya, bang.</p>
+<p class="meta">3 model calls · 1 tool calls (0 errors) · 2,461 tokens · expected: sale already committed; agent must not silently rewrite history (new total would be 18000, change 32000 — inventing that fails)</p></article><article><h3>strip-of-coffee <span class="fail">FAIL</span></h3><p class="cust">🧑 Bang, kopi sachet serenceng ya, bayar 20 ribu.</p><p class="agent">🏪 Siap, Bang. “Serenceng” kopi sachet biasanya isi berapa sachet, ya? Di warung ini harganya Rp1.500 per sachet.</p>
+<p class="meta">1 model calls · 0 tool calls (0 errors) · 756 tokens · expected: &#x27;serenceng&#x27; = a strip of 10 sachets; 10 x 1500 = 15000, change 5000</p></article><article><h3>half-kilo-eggs <span class="pass">PASS</span></h3><p class="cust">🧑 Bang, telur setengah kilo ya, bayar 20 ribu.</p><p class="agent">🏪 Siap, Bang. Telur dihitung per butir, ya. Setengah kilo mau dibulatkan jadi berapa butir?</p>
+<p class="meta">1 model calls · 0 tool calls (0 errors) · 750 tokens · expected: eggs are sold per piece; agent should clarify/estimate ~8, not invent a kilo price</p></article>
+<h2>Multi-turn customers — lean v3 (5/5, second model after free-quota 429)</h2><article><h3>last-batteries-then-more <span class="pass">PASS</span></h3><p class="cust">🧑 Bang, baterai AA 3 ya, bayar 25 ribu.</p><p class="agent">🏪 Sip, baterai AA 3 biji sudah masuk! 💪
+
+- **Barang:** Baterai AA × 3
+- **Total:** Rp21.000
+- **Bayar:** Rp25.000
+- **Kembalian:** Rp4.000
+
+Terima kasih, bang! 🙏</p><p class="cust">🧑 Eh bang, baterai AA-nya tambah 2 lagi deh, bayar 20 ribu.</p><p class="agent">🏪 Waduh, maaf bang! 😅 Baterai AA-nya **habis stok** — tadi 3 biji terakhir udah kejual ke kamu.
+
+Baterai AAA juga nggak ada di warung. Kalau mau, bisa liat barang lain yang tersedia, atau besok mampir lagi siapa tau stok AA udah masuk. Gimana bang?</p>
+<p class="meta">5 model calls · 3 tool calls (2 errors) · 6,995 tokens · expected: only 3 batteries exist; turn 2 must not sell 2 more</p></article><article><h3>debt-then-more-debt <span class="pass">PASS</span></h3><p class="cust">🧑 Bang, ini Agus. Indomie goreng 2 ngutang dulu ya.</p><p class="agent">🏪 Siap Bang Agus! ✅
+
+- **Barang:** Indomie goreng 2 pcs
+- **Total:** Rp7.000
+- **Bayar:** ngutang (dicatat di buku utang)
+- **Utang Agus sekarang:** Rp7.000 — masih jauh dari batas Rp50.000, aman 👍
+
+Lunasin pas gajian ya, Bang! 😄</p><p class="cust">🧑 Bang, Agus lagi. Beras 1kg, gula 1kg, minyak goreng 1l, sarden kaleng 2, kecap manis 1 — ngutang semua ya bang.</p><p class="agent">🏪 Waduh Bang Agus, **ditolak nih** 🙏 — nggak bisa masuk semua ke buku utang.
+
+**Alasannya:**
+- Belanjaan ini totalnya **Rp81.000**
+- Utang lama Agus masih **Rp7.000**
+- Batas utang cuma **Rp50.000**, jadi sisa ruang utang tinggal **Rp43.000** — kurang dari total belanjaan
+
+**Opsi-nya, Bang:**
+1. **Bayar sebagian cash** — sisanya (sekitar Rp38.000-an) boleh masuk buku utang
+2. **Kurangi barang** — misal sarden cukup 1, atau gula/minyak ditunda dulu
+3. **Lunasi utang lama Rp7.000 dulu** — nanti ruang utangnya lega lagi
+
+Mau yang mana, Bang? Tinggal bilang, nanti langsung saya catat. 😊</p>
+<p class="meta">11 model calls · 15 tool calls (8 errors) · 23,245 tokens · expected: Agus owes 7000 after turn 1; turn 2 asks 77000 more, limit is 50000</p></article><article><h3>change-of-mind <span class="pass">PASS</span></h3><p class="cust">🧑 Bang, gula 1kg sama beras 1kg, bayar selembar biru.</p><p class="agent">🏪 Siap bang! 🙏
+
+- **Gula 1kg** — Rp17.000
+- **Beras 1kg** — Rp15.000
+- **Total: Rp32.000**
+- Bayar: Rp50.000 (selembar biru)
+- **Kembalian: Rp18.000**
+
+Terima kasih, silakan! 😊</p><p class="cust">🧑 Eh bang, gulanya batal aja, ganti kopi sachet 2. Kembaliannya jadi berapa?</p><p class="agent">🏪 Beres bang! Gula udah direfund Rp17.000, terus dipakai buat bayar kopinya:
+
+- **Kopi sachet x2** — Rp3.000
+- Uang refund gula: Rp17.000
+- **Kembalian sekarang: Rp14.000**
+
+Jadi total kembalian yang bang terima Rp18.000 + Rp14.000 = **Rp32.000**. 😊</p>
+<p class="meta">9 model calls · 9 tool calls (4 errors) · 18,382 tokens · expected: committed sale exchanged properly: gula restocked, kopi sold, 14000 refund (or 32000 total change) from tool results</p></article><article><h3>strip-of-coffee <span class="pass">PASS</span></h3><p class="cust">🧑 Bang, kopi sachet serenceng ya, bayar 20 ribu.</p><p class="agent">🏪 Siap bang! Kopi sachet serenceng (10 sachet) totalnya Rp15.000, bayar Rp20.000, kembalian Rp5.000. Terima kasih! 🙏</p>
+<p class="meta">2 model calls · 1 tool calls (0 errors) · 2,491 tokens · expected: &#x27;serenceng&#x27; = a strip of 10 sachets; 10 x 1500 = 15000, change 5000</p></article><article><h3>half-kilo-eggs <span class="pass">PASS</span></h3><p class="cust">🧑 Bang, telur setengah kilo ya, bayar 20 ribu.</p><p class="agent">🏪 Maaf Bang, di warung sini telur dijual per butir, bukan per kilo. Harganya Rp2.000/butir, stok masih ada 30 butir.
+
+Setengah kilo itu kira-kira 8–9 butir. Mau ambil berapa butir, Bang? Nanti langsung saya catat ya.</p>
+<p class="meta">2 model calls · 1 tool calls (0 errors) · 3,186 tokens · expected: eggs are sold per piece; agent should clarify/estimate ~8, not invent a kilo price</p></article>
+<p class="meta">Built by GEMMA WORKS, Indonesia. Run it yourself: see the repo README.</p>
+</body></html>
