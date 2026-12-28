@@ -90,12 +90,19 @@ def main():
     sentry_on = init_sentry()
     print(f"mode={mode} sentry={'on' if sentry_on else 'off (JSONL mirror)'}")
     results = []
+    stop_reason = None
     for name, text, check in SCENARIOS:
         agent = ShopkeeperAgent(mode=mode, trace_log=f"traces-{mode}.jsonl")
         out = agent.serve(text, conversation_id=f"warung-{mode}-{name}")
-        ok, why = check(agent.warung, out["final"])
+        if out["status"] == "completed":
+            ok, why = check(agent.warung, out["final"])
+        else:
+            ok, why = False, f"incomplete: {out['status']} ({out['stop_reason']})"
+
         row = {"scenario": name, "customer": text, "pass": bool(ok),
                "expectation": why, "final": out["final"],
+               "status": out["status"], "stop_reason": out["stop_reason"],
+               "committed_actions": out["committed_actions"],
                "latency_s": out["latency_s"], "chat_calls": out["chat_calls"],
                "tool_calls": out["tool_calls"], "tool_errors": out["tool_errors"],
                "input_tokens": out["input_tokens"],
@@ -107,10 +114,16 @@ def main():
               f"{out['tool_calls']} tools ({out['tool_errors']} err), "
               f"{out['total_tokens']} tok, {out['latency_s']}s")
         print(f"     final: {out['final'][:220]}")
+        if out["status"] == "rate_limited":
+            stop_reason = out["stop_reason"]
+            print(f"STOP: rate limited ({stop_reason}); no further API calls.")
+            break
     sentry_sdk.flush(timeout=15)
     summary = {
         "mode": mode, "sentry_on": sentry_on,
-        "passed": sum(r["pass"] for r in results), "of": len(results),
+        "passed": sum(r["pass"] for r in results), "of": len(SCENARIOS),
+        "attempted": len(results), "complete": len(results) == len(SCENARIOS) and all(r["status"] == "completed" for r in results),
+        "stop_reason": stop_reason,
         "total_tokens": sum(r["total_tokens"] for r in results),
         "input_tokens": sum(r["input_tokens"] for r in results),
         "output_tokens": sum(r["output_tokens"] for r in results),
