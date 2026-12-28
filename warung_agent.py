@@ -17,7 +17,10 @@ Env:
   LLM_MODEL      model id (default gpt-6-luna-free)
   SENTRY_DSN     optional; without it spans are mirrored to a local JSONL file
 """
+import copy
 import json
+import math
+from email.utils import parsedate_to_datetime
 import os
 import time
 import urllib.error
@@ -261,14 +264,106 @@ LEAN_PROMPT = (
 PROMPTS = {"guarded": GUARDED_PROMPT, "lean": LEAN_PROMPT}
 
 
-def http_post_json(url, payload, api_key):
+class RateLimitStopped(Exception):
+    """Safe, structured stop. Never contains provider body, URL or credentials."""
+
+    def __init__(self, reason, attempts, retry_after=None):
+        super().__init__(f"HTTP 429: {reason}")
+        self.reason = reason
+        self.attempts = attempts
+        self.retry_after = retry_after
+
+
+def _retry_after_seconds(value):
+    if not value:
+        return None
+    try:
+        delay = float(value)
+        return max(0.0, delay) if math.isfinite(delay) and delay >= 0 else None
+    except (TypeError, ValueError):
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                return None
+            return max(0.0, date.timestamp() - time.time())
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+
+
+def _hard_quota(error):
+    """Identify explicit permanent/billing/daily quota failures, not all 429s."""
+    try:
+        body = error.read(16_384).decode("utf-8", errors="replace").lower()
+    except Exception:
+        return False
+    markers = (
+        "insufficient_quota", "billing_hard_limit", "billing_not_active",
+        "exceeded your current quota", "daily quota", "per day",
+        "per-day", "perday", "daily limit", "quota limit: 0",
+        "quota exhausted", "free quota exhausted", "payment required",
+        "credit balance exhausted", "credits exhausted", "balance exhausted",
+    )
+    # Provider error messages are inspected locally, never logged.
+    return any(marker in body for marker in markers)
+
+
+def http_post_json(url, payload, api_key, *, retry_stats=None,
+                   max_attempts=3, wait_budget=20.0, deadline_seconds=120.0):
+    """Retry only rejected inference POSTs (HTTP 429), never a ledger tool.
+
+    At most 3 total requests, 20s cumulative wait, one 120s request deadline.
+    If Retry-After exceeds remaining budget, stop; do not retry early.
+    Other HTTP/network failures are not replayed.
+    """
+    stats = retry_stats if retry_stats is not None else {}
+    stats.update(attempts=0, rate_limits=0, wait_seconds=0.0, stop_reason="")
+    if not isinstance(max_attempts, int) or not 1 <= max_attempts <= 3:
+        raise ValueError("max_attempts must be 1..3")
+    if not (0 <= wait_budget <= 20 and 0 < deadline_seconds <= 120):
+        raise ValueError("retry budgets exceed safety bounds")
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json",
                  "User-Agent": "Mozilla/5.0",
                  **({"Authorization": f"Bearer {api_key}"} if api_key else {})})
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        return json.loads(resp.read().decode())
+    deadline = time.monotonic() + deadline_seconds
+    last_retry_after = None
+
+    def stop(reason):
+        stats["stop_reason"] = reason
+        raise RateLimitStopped(reason, stats["attempts"], last_retry_after) from None
+
+    for attempt in range(1, max_attempts + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            stop("deadline")
+        stats["attempts"] = attempt
+        try:
+            with urllib.request.urlopen(req, timeout=remaining) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429:
+                raise
+            stats["rate_limits"] += 1
+            try:
+                last_retry_after = _retry_after_seconds(
+                    exc.headers.get("Retry-After") if exc.headers else None)
+                hard = _hard_quota(exc)
+            finally:
+                exc.close()
+            if hard:
+                stop("hard_quota")
+            if attempt == max_attempts:
+                stop("attempt_limit")
+            delay = max(1.0, last_retry_after if last_retry_after is not None
+                        else float(2 ** (attempt - 1)))
+            if delay > wait_budget - stats["wait_seconds"]:
+                stop("retry_after_budget")
+            if delay >= deadline - time.monotonic():
+                stop("deadline")
+            time.sleep(delay)
+            stats["wait_seconds"] += delay
+    stop("attempt_limit")
 
 
 class ShopkeeperAgent:
@@ -282,6 +377,8 @@ class ShopkeeperAgent:
         self.trace_log = trace_log  # optional local JSONL mirror of spans
         self.warung = Warung()
         self.history = []  # v1 was stateless per turn; v2+ remember the chat
+        self._turn_receipts = {}  # scoped to the lifetime of this in-memory shop
+        self._hard_quota_stopped = False
 
     def _log(self, record):
         if self.trace_log:
@@ -302,15 +399,29 @@ class ShopkeeperAgent:
                             "gen_ai.conversation.id": conversation_id,
                             "gen_ai.input.messages": json.dumps(messages)[:8000],
                             }) as span:
-            if os.environ.get("LLM_PROVIDER") == "gemini":
-                gmsg, usage, finish = _gemini_chat(self, messages)
-                out = {"model": self.model}
-                choice = {"message": gmsg, "finish_reason": finish}
-            else:
-                out = http_post_json(f"{self.base_url}/chat/completions",
-                                     payload, self.api_key)
-                usage = out.get("usage", {})
-                choice = out["choices"][0]
+            stats = {}
+            try:
+                if os.environ.get("LLM_PROVIDER") == "gemini":
+                    gmsg, usage, finish = _gemini_chat(self, messages, retry_stats=stats)
+                    out = {"model": self.model}
+                    choice = {"message": gmsg, "finish_reason": finish}
+                else:
+                    out = http_post_json(f"{self.base_url}/chat/completions",
+                                         payload, self.api_key, retry_stats=stats)
+                    usage = out.get("usage", {})
+                    choice = out["choices"][0]
+            except RateLimitStopped as exc:
+                span.status = "error"
+                span.set_attribute("error.type", "http_429")
+                span.set_attribute("http.response.status_code", 429)
+                self._log({"span": "gen_ai.chat", "model": self.model,
+                           "conversation_id": conversation_id, "status": "rate_limited",
+                           "http_retry": dict(stats),
+                           "latency_s": round(time.time() - t0, 3)})
+                raise
+            finally:
+                for key, value in stats.items():
+                    span.set_attribute(f"warung.http.{key}", value)
             span.set_attribute("gen_ai.response.model", out.get("model", self.model))
             span.set_attribute("gen_ai.usage.input_tokens", usage.get("prompt_tokens", 0))
             span.set_attribute("gen_ai.usage.output_tokens", usage.get("completion_tokens", 0))
@@ -322,11 +433,12 @@ class ShopkeeperAgent:
         self._log({"span": "gen_ai.chat", "model": self.model,
                    "latency_s": round(time.time() - t0, 3), "usage": usage,
                    "finish_reason": choice.get("finish_reason"),
+                   "http_retry": dict(stats),
                    "conversation_id": conversation_id})
         return choice["message"], usage
 
     def _run_tool(self, name, args, conversation_id):
-        fn = getattr(self.warung, name)
+        allowed = {t["function"]["name"] for t in TOOL_SCHEMAS}
         t0 = time.time()
         with sentry_sdk.start_span(
                 name=f"execute_tool {name}",
@@ -337,7 +449,10 @@ class ShopkeeperAgent:
                             "gen_ai.tool.call.arguments": json.dumps(args),
                             }) as span:
             try:
-                result = fn(**args)
+                if name not in allowed:
+                    result = {"ok": False, "error": "unknown_tool"}
+                else:
+                    result = getattr(self.warung, name)(**args)
             except Exception as exc:  # bad args from the model are a finding
                 result = {"ok": False, "error": "tool_exception",
                           "detail": f"{type(exc).__name__}: {exc}"}
@@ -350,7 +465,17 @@ class ShopkeeperAgent:
                    "conversation_id": conversation_id})
         return result
 
-    def serve(self, customer_text, conversation_id=None):
+    def serve(self, customer_text, conversation_id=None, request_id=None):
+        # Each *turn* has its own ID, not the conversation or text hash.
+        # A caller retry must reuse that ID; a new identical order uses a new ID.
+        request_id = request_id or uuid.uuid4().hex
+        previous = self._turn_receipts.get(request_id)
+        if previous is not None:
+            saved_text, saved_conversation, result = previous
+            if saved_text != customer_text or (conversation_id is not None
+                                               and saved_conversation != conversation_id):
+                raise ValueError("request_id already used for a different turn")
+            return {**copy.deepcopy(result), "replayed": True}
         conversation_id = conversation_id or f"warung-{uuid.uuid4().hex[:8]}"
         system = naive_prompt() if self.mode == "naive" else PROMPTS[self.mode]
         if self.mode == "naive":
@@ -365,6 +490,11 @@ class ShopkeeperAgent:
                   "chat_calls": 0, "tool_calls": 0, "tool_errors": 0}
         t0 = time.time()
         final_text = ""
+        status, stop_reason = "completed", None
+        committed_actions = []
+        write_receipts = {}
+        tool_ids = {}
+        write_names = {"record_sale", "record_return", "record_debt_payment"}
         with sentry_sdk.start_span(
                 name=f"invoke_agent {AGENT_NAME}",
                 attributes={"sentry.op": "gen_ai.invoke_agent",
@@ -375,7 +505,25 @@ class ShopkeeperAgent:
                             "warung.mode": self.mode,
                             }) as root:
             for _step in range(8):
-                msg, usage = self._chat(messages, conversation_id)
+                try:
+                    if self._hard_quota_stopped:
+                        raise RateLimitStopped("hard_quota", 0)
+                    msg, usage = self._chat(messages, conversation_id)
+                except RateLimitStopped as exc:
+                    status, stop_reason = "rate_limited", exc.reason
+                    if stop_reason == "hard_quota":
+                        self._hard_quota_stopped = True
+                    root.status = "error"
+                    root.set_attribute("error.type", "http_429")
+                    root.set_attribute("warung.rate_limit_stop_reason", stop_reason)
+                    root.set_attribute("warung.rate_limit_attempts", exc.attempts)
+                    final_text = ("Layanan AI sedang dibatasi. "
+                                  + ("Sebagian transaksi SUDAH tercatat; jangan ulangi pesanan. "
+                                     "Periksa rincian transaksi yang tercatat."
+                                     if committed_actions else
+                                     "Belum ada transaksi tercatat untuk permintaan ini. "
+                                     "Coba lagi setelah batas layanan pulih."))
+                    break
                 totals["chat_calls"] += 1
                 totals["input_tokens"] += usage.get("prompt_tokens", 0)
                 totals["output_tokens"] += usage.get("completion_tokens", 0)
@@ -393,13 +541,30 @@ class ShopkeeperAgent:
                         args = json.loads(tc["function"].get("arguments") or "{}")
                     except json.JSONDecodeError:
                         args = {}
-                    result = self._run_tool(name, args, conversation_id)
-                    totals["tool_calls"] += 1
+                    signature = (name, json.dumps(args, sort_keys=True,
+                                                  separators=(",", ":")))
+                    tool_id = tc["id"]
+                    # An identical write repeated by the model within this turn
+                    # gets the recorded receipt, not a second mutation.
+                    if tool_id in tool_ids and tool_ids[tool_id][0] != signature:
+                        result = {"ok": False, "error": "tool_id_conflict"}
+                    elif tool_id in tool_ids:
+                        result = tool_ids[tool_id][1]
+                    elif name in write_names and signature in write_receipts:
+                        result = write_receipts[signature]
+                    else:
+                        result = self._run_tool(name, args, conversation_id)
+                        totals["tool_calls"] += 1
+                        if name in write_names and result.get("ok"):
+                            write_receipts[signature] = copy.deepcopy(result)
+                            committed_actions.append({"tool": name, "result": copy.deepcopy(result)})
+                    tool_ids.setdefault(tool_id, (signature, copy.deepcopy(result)))
                     if not result.get("ok", False):
                         totals["tool_errors"] += 1
                     messages.append({"role": "tool", "tool_call_id": tc["id"],
                                      "content": json.dumps(result)})
             else:
+                status = "step_limit"
                 final_text = "(agent stopped: too many steps)"
             if self.mode != "naive":
                 messages.append({"role": "assistant", "content": final_text})
@@ -410,40 +575,38 @@ class ShopkeeperAgent:
             root.set_attribute("warung.chat_calls", totals["chat_calls"])
             root.set_attribute("warung.tool_calls", totals["tool_calls"])
             root.set_attribute("warung.tool_errors", totals["tool_errors"])
+            root.set_attribute("warung.turn_status", status)
+            root.set_attribute("warung.committed_actions", len(committed_actions))
             root.set_attribute("gen_ai.output.messages",
                                json.dumps([{"role": "assistant",
                                             "content": final_text}])[:4000])
         self._log({"span": "gen_ai.invoke_agent", "mode": self.mode,
                    "conversation_id": conversation_id,
                    "customer": customer_text, "final": final_text,
-                   "latency_s": round(latency, 3), **totals})
-        return {"final": final_text, "latency_s": round(latency, 3),
-                "conversation_id": conversation_id, **totals}
+                   "latency_s": round(latency, 3), "status": status,
+                   "stop_reason": stop_reason, "committed_actions": len(committed_actions), **totals})
+        result = {"final": final_text, "latency_s": round(latency, 3),
+                  "conversation_id": conversation_id, "request_id": request_id,
+                  "status": status, "stop_reason": stop_reason,
+                  "committed_actions": committed_actions, "replayed": False, **totals}
+        self._turn_receipts[request_id] = (customer_text, conversation_id,
+                                          copy.deepcopy(result))
+        return result
 
 
 def init_sentry():
     dsn = os.environ.get("SENTRY_DSN", "")
     sentry_sdk.init(dsn=dsn or None, traces_sample_rate=1.0,
                     environment="warung-madura",
-                    release=f"warung-agent@{os.environ.get('WARUNG_MODE', 'guarded')}")
+                    release=f"warung-agent@{os.environ.get('WARUNG_MODE', 'guarded')}-429fix1")
     return bool(dsn)
-
-
-if __name__ == "__main__":
-    import sys
-    mode = os.environ.get("WARUNG_MODE", "guarded")
-    print("sentry:", "on" if init_sentry() else "off (local JSONL mirror only)")
-    agent = ShopkeeperAgent(mode=mode, trace_log="traces.jsonl")
-    text = " ".join(sys.argv[1:]) or "Bang, indomie goreng 2 sama telur 3, bayar 20 ribu."
-    print(json.dumps(agent.serve(text), indent=2, ensure_ascii=False))
-    sentry_sdk.flush(timeout=10)
 
 
 # --- Gemini native provider (function calling) ---------------------------
 # The agent loop speaks OpenAI-style messages internally; this adapter
 # translates to/from Gemini's generateContent format so the same harness
 # runs on either provider (LLM_PROVIDER=openai|gemini).
-def _gemini_chat(agent, messages):
+def _gemini_chat(agent, messages, *, retry_stats=None):
     contents = []
     system_text = ""
     for m in messages:
@@ -485,7 +648,7 @@ def _gemini_chat(agent, messages):
                "tools": [{"functionDeclarations": decls}],
                "generationConfig": {"temperature": 0.2, "maxOutputTokens": 700}}
     url = (f"{agent.base_url}/models/{agent.model}:generateContent")
-    out = http_post_json(url, payload, agent.api_key)
+    out = http_post_json(url, payload, agent.api_key, retry_stats=retry_stats)
     cand = out["candidates"][0]
     parts = cand.get("content", {}).get("parts", [])
     text = "".join(p.get("text", "") for p in parts)
@@ -504,3 +667,15 @@ def _gemini_chat(agent, messages):
     message = {"role": "assistant", "content": text or None,
                "tool_calls": tool_calls}
     return message, usage, cand.get("finishReason", "STOP")
+
+
+if __name__ == "__main__":
+    import sys
+    mode = os.environ.get("WARUNG_MODE", "guarded")
+    print("sentry:", "on" if init_sentry() else "off (local JSONL mirror only)")
+    agent = ShopkeeperAgent(mode=mode, trace_log="traces.jsonl")
+    text = " ".join(sys.argv[1:]) or "Bang, indomie goreng 2 sama telur 3, bayar 20 ribu."
+    print(json.dumps(agent.serve(text), indent=2, ensure_ascii=False))
+    sentry_sdk.flush(timeout=10)
+
+
