@@ -92,3 +92,61 @@ Without `SENTRY_DSN`, spans are mirrored to a local `traces-<mode>.jsonl`.
 agent reply, tool calls, tokens) — open it in a browser, no server needed.
 
 MIT licensed. Built by GEMMA WORKS, Indonesia.
+
+## 429 resilience candidate (Dodi, 28 December 2026)
+
+Based on Robo's exact source commit `d7da070` (source ZIP SHA-256
+`b6d75db7fad4c86f54b34edc125b12a73fbe15db1eb47f71484940b01f58d414`).
+This targets the `warung-madura-agent` project and does not replace the
+separate, already published local-model `warung-trace` contest project.
+
+- Retry only HTTP 429 at the inference HTTP boundary (OpenAI-compatible and
+  Gemini). Up to three total attempts, 20 seconds cumulative backoff.
+  Honor Retry-After (seconds or HTTP date), falling back to 1s then 2s;
+  stop rather than retry early if the wait/deadline budget is insufficient.
+  Per-attempt socket timeout is limited by a 120s monotonic request budget;
+  urllib's socket timeout is not a strict total streamed-body deadline.
+  Explicit hard/daily/billing quota stops immediately, and the same in-memory
+  agent will not make further inference calls after a hard quota stop.
+  No new provider, API key, billing or hidden extra retry on other status codes.
+- If inference remains unavailable, return `status=rate_limited`, a safe
+  explanation and `committed_actions` if tools already wrote state. Never
+  restart the full order. The eval scripts stop the batch and report
+  incomplete/attempted separately from passed/expected; they do not pretend
+  that unevaluated scenarios passed.
+- A repeated identical mutation within a turn returns the first receipt
+  instead of re-executing; an explicit stable `request_id` lets a caller
+  replay a completed/failed turn's recorded result without another API call or
+  mutation. Use a new ID for a genuinely new order, even identical text.
+  This guard is in-memory like the source shop; not durable across process
+  restart, not a multi-threaded or production banking guarantee. An order
+  without an explicit ID gets a new random ID; retain the returned ID for
+  any retry. A rate-limited turn with no commits can be attempted later
+  with a new ID after the provider limit recovers; never repeat an order
+  that has committed actions.
+- Local JSONL and actual SDK spans report `warung.http.attempts`,
+  `warung.http.rate_limits`, `warung.http.wait_seconds`,
+  `warung.http.stop_reason` and root `warung.turn_status`. Error bodies
+  and credentials are not logged. Token usage remains actual provider
+  response usage, not estimates/unknown usage from rejected requests.
+  Release suffix `-429fix1` differentiates candidate traces.
+- Gemini adapter CLI moved below its function definition to avoid a
+  pre-existing NameError on direct script invocation; prompts/catalog and
+  original grading cases unchanged. Historical benchmark table above is
+  from the previous release and not a result of this patch.
+
+### Reproduce offline tests (no inference credentials or Sentry DSN needed)
+
+```sh
+python -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt
+SENTRY_AGENT_HINTS=0 python -m unittest discover -s tests -v
+```
+
+27 checks passed using the genuine sentry-sdk 3.1.0, including actual local
+HTTP 429→200, injected 429s, hard quota, Retry-After date/budget/deadline,
+all three agent modes, native Gemini adapter, ledger sale/return/debt
+replay, same vs new request ID, and both eval entry points. The SDK local
+in-memory transport verified spans and error attributes; no cloud event was
+sent and no live model/API quality or restored upstream quota is claimed.
