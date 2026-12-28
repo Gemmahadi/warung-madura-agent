@@ -1,0 +1,32 @@
+test_429_after_commit_retry_inference_only (test_429fix.AgentTests.test_429_after_commit_retry_inference_only) ... ok
+test_429_before_tool_then_success (test_429fix.AgentTests.test_429_before_tool_then_success) ... ok
+test_gemini_adapter_uses_retry (test_429fix.AgentTests.test_gemini_adapter_uses_retry) ... ok
+test_hard_quota_circuit_stops_new_turn (test_429fix.AgentTests.test_hard_quota_circuit_stops_new_turn) ... ok
+test_naive_actual_alert_path_and_guarded (test_429fix.AgentTests.test_naive_actual_alert_path_and_guarded) ... ok
+test_new_identical_order_is_distinct (test_429fix.AgentTests.test_new_identical_order_is_distinct) ... ok
+test_normal_order (test_429fix.AgentTests.test_normal_order) ... ok
+test_permanent_after_commit_replay_receipt (test_429fix.AgentTests.test_permanent_after_commit_replay_receipt) ... ok
+test_permanent_before_commit (test_429fix.AgentTests.test_permanent_before_commit) ... ok
+test_repeated_write_with_new_tool_id_same_turn (test_429fix.AgentTests.test_repeated_write_with_new_tool_id_same_turn) ... ok
+test_replayed_return_and_debt_payment (test_429fix.AgentTests.test_replayed_return_and_debt_payment) ... ok
+test_same_id_different_text_rejected (test_429fix.AgentTests.test_same_id_different_text_rejected) ... ok
+test_conversations_stop_and_do_not_grade_partial (test_429fix.EvalTests.test_conversations_stop_and_do_not_grade_partial) ... ok
+test_eval_stops_on_quota_and_preserves_partial (test_429fix.EvalTests.test_eval_stops_on_quota_and_preserves_partial) ... ok
+test_429_then_200_same_payload (test_429fix.HTTPTests.test_429_then_200_same_payload) ... ok
+test_cumulative_budget (test_429fix.HTTPTests.test_cumulative_budget) ... ok
+test_deadline_stops_without_wait (test_429fix.HTTPTests.test_deadline_stops_without_wait) ... ok
+test_explicit_quota_stops_first_attempt (test_429fix.HTTPTests.test_explicit_quota_stops_first_attempt) ... ok
+test_http_date (test_429fix.HTTPTests.test_http_date) ... ok
+test_long_retry_after_never_retries_early (test_429fix.HTTPTests.test_long_retry_after_never_retries_early) ... ok
+test_loopback_real_http_429_then_200 (test_429fix.HTTPTests.test_loopback_real_http_429_then_200) ... ok
+test_malformed_headers_fallback (test_429fix.HTTPTests.test_malformed_headers_fallback) ... ok
+test_other_codes_never_retried (test_429fix.HTTPTests.test_other_codes_never_retried) ... ok
+test_persistent_429_stops_at_three (test_429fix.HTTPTests.test_persistent_429_stops_at_three) ... ok
+test_resource_exhausted_not_necessarily_hard_quota (test_429fix.HTTPTests.test_resource_exhausted_not_necessarily_hard_quota) ... ok
+test_success_one_request (test_429fix.HTTPTests.test_success_one_request) ... ok
+test_real_sdk_local_transport_retry_and_stop_attributes (test_429fix.SentryEnvelopeTests.test_real_sdk_local_transport_retry_and_stop_attributes) ... ok
+
+----------------------------------------------------------------------
+Ran 27 tests in 1.040s
+
+OK
