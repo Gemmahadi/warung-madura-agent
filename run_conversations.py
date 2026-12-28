@@ -60,20 +60,33 @@ def main():
     sentry_on = init_sentry()
     print(f"mode={mode} sentry={'on' if sentry_on else 'off (JSONL mirror)'}")
     results = []
+    stop_reason = None
     for name, turns, check in CONVERSATIONS:
         agent = ShopkeeperAgent(mode=mode, trace_log=f"traces-{mode}.jsonl")
         finals, agg = [], {"chat_calls": 0, "tool_calls": 0, "tool_errors": 0,
                            "total_tokens": 0, "input_tokens": 0,
                            "output_tokens": 0, "latency_s": 0.0}
+        status = "completed"
+        committed_actions = []
         for i, text in enumerate(turns):
             out = agent.serve(text, conversation_id=f"warung-{mode}-{name}")
             finals.append(out["final"])
             for k in agg:
                 agg[k] += out[k]
             print(f"  [{name} t{i+1}] {out['final'][:200]}")
-        ok, why = check(agent.warung, finals)
+            committed_actions.extend(out["committed_actions"])
+            status = out["status"]
+            if status != "completed":
+                if status == "rate_limited":
+                    stop_reason = out["stop_reason"]
+                break
+        if status == "completed":
+            ok, why = check(agent.warung, finals)
+        else:
+            ok, why = False, f"incomplete: {status} ({stop_reason})"
         row = {"scenario": name, "turns": turns, "pass": bool(ok),
-               "expectation": why, "finals": finals,
+               "expectation": why, "finals": finals, "status": status,
+               "stop_reason": stop_reason, "committed_actions": committed_actions,
                "sales": agent.warung.sales, "debts": agent.warung.debts,
                "stock_baterai_aa": agent.warung.stock["baterai aa"], **agg}
         row["latency_s"] = round(row["latency_s"], 2)
@@ -81,9 +94,14 @@ def main():
         print(f"{'PASS' if ok else 'FAIL'} {name}: {agg['chat_calls']} chat, "
               f"{agg['tool_calls']} tools ({agg['tool_errors']} err), "
               f"{agg['total_tokens']} tok")
+        if stop_reason is not None:
+            print(f"STOP: rate limited ({stop_reason}); no further API calls.")
+            break
     sentry_sdk.flush(timeout=15)
     summary = {"mode": mode, "sentry_on": sentry_on,
-               "passed": sum(r["pass"] for r in results), "of": len(results),
+               "passed": sum(r["pass"] for r in results), "of": len(CONVERSATIONS),
+               "attempted": len(results), "complete": len(results) == len(CONVERSATIONS) and all(r["status"] == "completed" for r in results),
+               "stop_reason": stop_reason,
                "total_tokens": sum(r["total_tokens"] for r in results),
                "tool_errors": sum(r["tool_errors"] for r in results),
                "results": results}
